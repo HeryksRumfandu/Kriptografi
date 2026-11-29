@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""
+secure_share_link.py
+Checkpoint 4 - Solusi yang diusulkan untuk kelemahan F1-F4 pada tautan berbagi.
+
+Empat perbaikan, masing-masing menutup satu kegagalan desain pada laporan:
+  1. Token 128 bit dari CSPRNG                 -> menutup F1 (prediksi) dan F2 (token pendek)
+  2. Server hanya menyimpan SHA-256 dari token -> bocornya basis data tidak membocorkan tautan
+  3. Masa berlaku + pencabutan                 -> menutup F4 (tautan abadi)
+  4. Daftar penerima (ACL) + batas percobaan   -> menutup F3 (tautan diteruskan) dan enumerasi
+
+Pemakaian:  python secure_share_link.py      (menjalankan uji mandiri)
+"""
+
+import hashlib
+import secrets
+import time
+
+MAX_FAIL = 5          # percobaan gagal yang diizinkan per peminta
+FAIL_WINDOW = 60      # dalam jendela waktu (detik)
+
+
+class SecureShareService:
+    def __init__(self):
+        self._db = {}       # sha256(token) -> catatan berkas
+        self._fails = {}    # peminta -> daftar waktu percobaan gagal
+
+    @staticmethod
+    def _digest(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    # --- pembuatan tautan -------------------------------------------------
+    def create_link(self, owner, allowed=None, ttl=3600, now=None):
+        """Mengembalikan token. Yang disimpan server hanya hash-nya."""
+        now = time.time() if now is None else now
+        token = secrets.token_urlsafe(16)                 # 128 bit dari CSPRNG
+        self._db[self._digest(token)] = {
+            "owner": owner,
+            "allowed": None if allowed is None else set(allowed) | {owner},
+            "expires": now + ttl,
+        }
+        return token
+
+    def revoke(self, token, owner):
+        rec = self._db.get(self._digest(token))
+        if rec and rec["owner"] == owner:
+            del self._db[self._digest(token)]
+            return True
+        return False
+
+    # --- pembukaan tautan -------------------------------------------------
+    def _is_blocked(self, requester, now):
+        recent = [t for t in self._fails.get(requester, []) if now - t < FAIL_WINDOW]
+        self._fails[requester] = recent
+        return len(recent) >= MAX_FAIL
+
+    def _register_fail(self, requester, now):
+        self._fails.setdefault(requester, []).append(now)
+
+    def open_link(self, token, requester, now=None):
+        now = time.time() if now is None else now
+        if self._is_blocked(requester, now):
+            return "DIBLOKIR"                              # pembatasan laju
+        rec = self._db.get(self._digest(token))
+        if rec is None:
+            self._register_fail(requester, now)            # tebakan salah dicatat
+            return "DITOLAK"
+        if now > rec["expires"]:
+            return "KEDALUWARSA"
+        if rec["allowed"] is not None and requester not in rec["allowed"]:
+            self._register_fail(requester, now)
+            return "DITOLAK"                               # tautan diteruskan tidak cukup
+        return "DITERIMA"
+
+
+def self_test():
+    svc = SecureShareService()
+    t0 = 1_000_000.0
+    tok = svc.create_link("andi", allowed={"budi"}, ttl=3600, now=t0)
+    hasil = []
+
+    def cek(nama, nilai, harapan):
+        status = "LULUS" if nilai == harapan else "GAGAL"
+        hasil.append((nama, nilai, status))
+        print(f"  [{status}] {nama:<52} -> {nilai}")
+        assert nilai == harapan, nama
+
+    print("Uji mandiri SecureShareService")
+    cek("Penerima sah membuka tautan", svc.open_link(tok, "budi", t0 + 10), "DITERIMA")
+    cek("Pihak ketiga memegang tautan yang diteruskan", svc.open_link(tok, "eve", t0 + 11), "DITOLAK")
+    cek("Tautan kedaluwarsa setelah masa berlaku", svc.open_link(tok, "budi", t0 + 7200), "KEDALUWARSA")
+
+    tok2 = svc.create_link("andi", allowed={"budi"}, now=t0)
+    cek("Pemilik mencabut tautan", svc.revoke(tok2, "andi"), True)
+    cek("Tautan yang dicabut tidak bisa dibuka", svc.open_link(tok2, "budi", t0 + 5), "DITOLAK")
+
+    bocor = list(svc._db.keys())[0]                         # yang tercuri bila basis data bocor
+    cek("Hash dari basis data tidak berfungsi sebagai tautan", svc.open_link(bocor, "eve2", t0 + 20), "DITOLAK")
+
+    svc2 = SecureShareService()
+    svc2.create_link("andi", now=t0)
+    status = [svc2.open_link(secrets.token_urlsafe(16), "penebak", t0 + i) for i in range(8)]
+    cek("Penebak diblokir setelah 5 tebakan salah", status[-1], "DIBLOKIR")
+    print(f"\nRingkasan: {sum(1 for h in hasil if h[2] == 'LULUS')} dari {len(hasil)} uji lulus")
+
+
+if __name__ == "__main__":
+    self_test()
