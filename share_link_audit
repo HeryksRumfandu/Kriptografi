@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""
+share_link_audit.py
+Checkpoint 4 - Cryptographic Security Audit (Kriptografi)
+
+Pertanyaan yang diuji:
+    Sebuah tautan berbagi ("anyone with the link") pada layanan cloud storage
+    pada dasarnya adalah KATA SANDI yang ditempel di URL. Seberapa kuat kata
+    sandi itu ternyata hanya bergantung pada dua hal yang sering terlupakan:
+      (1) berapa banyak entropi SEBENARNYA yang dikandung token, dan
+      (2) dari sumber acak apa token itu dibuat.
+
+Eksperimen:
+    A. "Berapa permintaan sampai tautan valid pertama ditemukan?"
+       Empat cara membuat token dibandingkan di bawah penyerang yang sama:
+         1. Counter berurutan
+         2. PRNG biasa (Mersenne Twister) dengan seed = waktu server menyala
+         3. Token pendek 6 karakter dari CSPRNG
+         4. Token 128 bit dari CSPRNG (secrets.token_urlsafe(16))
+    B. "Berapa berkas yang terbuka dengan anggaran permintaan tetap?"
+    C. "Tautan yang diteruskan": mode link (bearer) vs mode terbatas (ACL).
+
+Hanya memakai pustaka standar Python. matplotlib bersifat opsional (--plot).
+Seluruh server di sini SIMULASI di memori; tidak ada koneksi ke layanan nyata.
+
+Pemakaian:
+    python share_link_audit.py
+    python share_link_audit.py --files 100000 --budget 5000000 --trials 10 --plot
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import secrets
+import string
+import time
+
+ALPHABET = string.digits + string.ascii_letters      # 62 simbol (base62)
+BASE = len(ALPHABET)
+WINDOW_SECONDS = 24 * 60 * 60                         # tebakan waktu menyala server: 24 jam
+SHORT_LEN = 6
+PRNG_LEN = 10
+HERE = os.path.dirname(os.path.abspath(__file__))     # folder tempat skrip berada
+ROUND_SEED = 2026                                     # seed harness eksperimen (bukan target)
+
+
+# --------------------------------------------------------------------------
+# Server simulasi
+# --------------------------------------------------------------------------
+class ShareServer:
+    """Server berbagi berkas minimalis. Setiap open_* dihitung sebagai 1 permintaan."""
+
+    def __init__(self):
+        self.links = {}          # token -> pemilik (mode link)
+        self.acl = {}            # token -> himpunan pengguna yang berhak (mode terbatas)
+        self.requests = 0
+
+    def publish(self, token, owner, allowed=None):
+        self.links[token] = owner
+        if allowed is not None:
+            self.acl[token] = set(allowed) | {owner}
+
+    def open_link(self, token, requester):
+        """Mode 'anyone with the link': identitas peminta TIDAK diperiksa."""
+        self.requests += 1
+        return token in self.links
+
+    def open_restricted(self, token, requester):
+        """Mode terbatas: token saja tidak cukup, identitas harus ada di ACL."""
+        self.requests += 1
+        return requester in self.acl.get(token, set())
+
+
+# --------------------------------------------------------------------------
+# Empat cara membuat token
+# --------------------------------------------------------------------------
+def to_base62(n, length):
+    chars = []
+    for _ in range(length):
+        n, r = divmod(n, BASE)
+        chars.append(ALPHABET[r])
+    return "".join(reversed(chars))
+
+
+def gen_sequential(n, start=100_000):
+    """Token = nomor urut. Mudah ditebak: tetangga dari tautan sendiri."""
+    return [str(start + i) for i in range(n)]
+
+
+def gen_time_seeded(n, seed, length=PRNG_LEN):
+    """Token terlihat acak (10 karakter base62) tetapi berasal dari PRNG ber-seed waktu."""
+    rng = random.Random(seed)
+    return ["".join(rng.choice(ALPHABET) for _ in range(length)) for _ in range(n)]
+
+
+def gen_short_csprng(n, length=SHORT_LEN):
+    """Token 6 karakter dari CSPRNG. Disimpan sebagai bilangan bulat [0, 62^6)
+    agar simulasi cepat; to_base62() memberi bentuk teksnya."""
+    space = BASE ** length
+    return [secrets.randbelow(space) for _ in range(n)]
+
+
+def gen_strong_csprng(n):
+    """Token 128 bit dari CSPRNG (22 karakter base64url)."""
+    return [secrets.token_urlsafe(16) for _ in range(n)]
+
+
+# --------------------------------------------------------------------------
+# Eksperimen A: permintaan sampai tautan valid pertama
+# --------------------------------------------------------------------------
+def attack_sequential(server, n):
+    """Penyerang membuat berkas sendiri lalu menebak token di sekitarnya."""
+    own_token = 100_000 + n                    # token berkas milik penyerang (urutan berikutnya)
+    server.publish(str(own_token), "eve")
+    server.requests = 0
+    guess = own_token - 1
+    while guess >= 0:
+        if server.open_link(str(guess), "eve"):
+            return server.requests
+        guess -= 1
+    return None
+
+
+def attack_time_seeded(server, boot_time):
+    """Penyerang tahu server menyala dalam 24 jam terakhir. Ia mencoba setiap
+    kemungkinan seed (detik), membangkitkan token pertama, lalu menguji ke server."""
+    server.requests = 0
+    start = boot_time - random.randrange(WINDOW_SECONDS)   # awal jendela pencarian
+    for seed in range(start, start + WINDOW_SECONDS):
+        rng = random.Random(seed)
+        first = "".join(rng.choice(ALPHABET) for _ in range(PRNG_LEN))
+        if server.open_link(first, "eve"):
+            return server.requests, seed
+    return None, None
+
+
+def attack_random_guess(server, space, max_requests):
+    """Penyerang menebak token acak seragam sampai ketemu atau anggaran habis."""
+    server.requests = 0
+    rng = random.Random()
+    for _ in range(max_requests):
+        if server.open_link(rng.randrange(space), "eve"):
+            return server.requests
+    return None
+
+
+def experiment_first_hit(n_files, trials, cap):
+    random.seed(ROUND_SEED)
+    out = {}
+
+    # 1. Counter berurutan
+    reqs = []
+    for _ in range(trials):
+        s = ShareServer()
+        for t in gen_sequential(n_files):
+            s.publish(t, "andi")
+        reqs.append(attack_sequential(s, n_files))
+    out["sequential"] = reqs
+
+    # 2. PRNG ber-seed waktu
+    reqs = []
+    for _ in range(trials):
+        boot = 1_780_000_000 + random.randrange(10_000_000)
+        s = ShareServer()
+        for t in gen_time_seeded(n_files, boot):
+            s.publish(t, "andi")
+        r, seed = attack_time_seeded(s, boot)
+        assert seed == boot, "seed hasil tebakan harus sama dengan seed sebenarnya"
+        reqs.append(r)
+    out["time_seeded"] = reqs
+
+    # 3. Token pendek CSPRNG
+    space = BASE ** SHORT_LEN
+    reqs = []
+    for _ in range(trials):
+        s = ShareServer()
+        for t in gen_short_csprng(n_files):
+            s.publish(t, "andi")
+        r = attack_random_guess(s, space, cap)
+        reqs.append(r if r is not None else cap)
+    out["short_csprng"] = reqs
+    return out
+
+
+# --------------------------------------------------------------------------
+# Eksperimen B: berkas terbuka dengan anggaran tetap
+# --------------------------------------------------------------------------
+def experiment_budget(n_files, budget):
+    random.seed(ROUND_SEED)
+    out = {}
+
+    # 1. Counter: tebak turun satu per satu sampai anggaran habis
+    s = ShareServer()
+    for t in gen_sequential(n_files):
+        s.publish(t, "andi")
+    found, g = 0, 100_000 + n_files
+    s.requests = 0
+    while s.requests < budget and g >= 100_000:
+        g -= 1
+        if s.open_link(str(g), "eve"):
+            found += 1
+    out["sequential"] = found
+
+    # 2. PRNG ber-seed waktu: cari seed, lalu bangkitkan ulang seluruh token
+    boot = 1_780_000_000 + random.randrange(10_000_000)
+    s = ShareServer()
+    for t in gen_time_seeded(n_files, boot):
+        s.publish(t, "andi")
+    r, seed = attack_time_seeded(s, boot)
+    found = 0
+    if r is not None:
+        for t in gen_time_seeded(n_files, seed):
+            if s.requests >= budget:
+                break
+            if s.open_link(t, "eve"):
+                found += 1
+    out["time_seeded"] = found
+
+    # 3. Token pendek CSPRNG
+    space = BASE ** SHORT_LEN
+    s = ShareServer()
+    for t in gen_short_csprng(n_files):
+        s.publish(t, "andi")
+    found, rng = 0, random.Random()
+    for _ in range(budget):
+        if s.open_link(rng.randrange(space), "eve"):
+            found += 1
+    out["short_csprng"] = found
+    out["short_csprng_expected"] = n_files * budget / space
+
+    # 4. Token 128 bit: tidak disimulasikan (ruang 2^128), cukup dihitung
+    out["strong_csprng_expected"] = n_files * budget / (2 ** 128)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Eksperimen C: tautan diteruskan
+# --------------------------------------------------------------------------
+def experiment_forwarded():
+    s = ShareServer()
+    token = secrets.token_urlsafe(16)
+    s.publish(token, "andi", allowed={"budi"})
+    return {
+        "mode_link_pemilik": s.open_link(token, "andi"),
+        "mode_link_budi": s.open_link(token, "budi"),
+        "mode_link_pihak_ketiga": s.open_link(token, "eve"),
+        "mode_terbatas_budi": s.open_restricted(token, "budi"),
+        "mode_terbatas_pihak_ketiga": s.open_restricted(token, "eve"),
+    }
+
+
+# --------------------------------------------------------------------------
+# Analisis entropi dan estimasi waktu
+# --------------------------------------------------------------------------
+def entropy_table(n_files):
+    rows = [
+        # nama, bit nominal, bit efektif (ruang yang harus dijelajahi penyerang)
+        ("Counter berurutan", math.log2(10 ** 6), 0.0),
+        ("PRNG seed waktu (10 kar.)", PRNG_LEN * math.log2(BASE), math.log2(WINDOW_SECONDS)),
+        ("CSPRNG 6 karakter", SHORT_LEN * math.log2(BASE), SHORT_LEN * math.log2(BASE)),
+        ("CSPRNG 128 bit", 128.0, 128.0),
+    ]
+    return [{"nama": n, "bit_nominal": round(a, 1), "bit_efektif": round(b, 1)} for n, a, b in rows]
+
+
+def seconds_to_first_hit(space, n_files, rate):
+    return (space / n_files) / rate
+
+
+def humanize(seconds):
+    units = [("tahun", 365 * 24 * 3600), ("hari", 24 * 3600), ("jam", 3600),
+             ("menit", 60), ("detik", 1)]
+    if seconds >= 1e12 * 365 * 24 * 3600:
+        return f"{seconds / (365 * 24 * 3600):.2e} tahun"
+    for name, size in units:
+        if seconds >= size:
+            return f"{seconds / size:,.1f} {name}"
+    return f"{seconds:.3f} detik"
+
+
+# --------------------------------------------------------------------------
+# Laporan
+# --------------------------------------------------------------------------
+def mean(xs):
+    return sum(xs) / len(xs)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Audit kekuatan tautan berbagi (simulasi).")
+    ap.add_argument("--files", type=int, default=100_000, help="jumlah berkas di server")
+    ap.add_argument("--budget", type=int, default=5_000_000, help="anggaran permintaan penyerang")
+    ap.add_argument("--trials", type=int, default=10, help="jumlah pengulangan eksperimen A")
+    ap.add_argument("--plot", action="store_true", help="simpan grafik chart.png (butuh matplotlib)")
+    ap.add_argument("--replot", action="store_true", help="gambar ulang chart.png dari results.json saja")
+    args = ap.parse_args()
+    if args.replot:
+        replot()
+        return
+
+    t0 = time.time()
+    n = args.files
+    print(f"== Setelan: {n:,} berkas | anggaran {args.budget:,} permintaan | {args.trials} ulangan ==\n")
+
+    # A
+    print("[A] Permintaan sampai tautan valid pertama ditemukan")
+    a = experiment_first_hit(n, args.trials, cap=50_000_000)
+    summary = {}
+    for key, label in [("sequential", "Counter berurutan"),
+                       ("time_seeded", "PRNG seed waktu"),
+                       ("short_csprng", "CSPRNG 6 karakter")]:
+        xs = a[key]
+        summary[key] = {"mean": mean(xs), "min": min(xs), "max": max(xs)}
+        print(f"  {label:<22} rata-rata {mean(xs):>12,.0f}   min {min(xs):>10,}   maks {max(xs):>10,}")
+    strong = (2 ** 128) / n
+    summary["strong_csprng"] = {"mean": strong, "analitik": True}
+    print(f"  {'CSPRNG 128 bit':<22} perkiraan analitik {strong:.2e} permintaan\n")
+
+    # Teori untuk pembanding
+    print("    Pembanding teori (ruang / jumlah berkas):")
+    print(f"      6 karakter  : {BASE ** SHORT_LEN / n:,.0f} permintaan")
+    print(f"      seed waktu  : {WINDOW_SECONDS / 2:,.0f} permintaan (rata-rata, jendela 24 jam)\n")
+
+    # B
+    print(f"[B] Berkas terbuka dengan anggaran {args.budget:,} permintaan")
+    b = experiment_budget(n, args.budget)
+    print(f"  Counter berurutan   : {b['sequential']:,} dari {n:,}")
+    print(f"  PRNG seed waktu     : {b['time_seeded']:,} dari {n:,}")
+    print(f"  CSPRNG 6 karakter   : {b['short_csprng']:,} dari {n:,}  (harapan {b['short_csprng_expected']:.1f})")
+    print(f"  CSPRNG 128 bit      : harapan {b['strong_csprng_expected']:.1e} berkas\n")
+
+    # Waktu nyata
+    print("[Estimasi waktu sampai tautan valid pertama, bila laju tebak = R permintaan/detik]")
+    spaces = [("CSPRNG 6 karakter", BASE ** SHORT_LEN), ("CSPRNG 128 bit", 2 ** 128)]
+    for name, space in spaces:
+        for rate in (1_000, 1_000_000):
+            print(f"  {name:<20} R={rate:>9,}/dtk -> {humanize(seconds_to_first_hit(space, n, rate))}")
+    print()
+
+    # C
+    print("[C] Tautan diteruskan ke pihak lain")
+    c = experiment_forwarded()
+    for k, v in c.items():
+        print(f"  {k:<30}: {'AKSES DIBERIKAN' if v else 'ditolak'}")
+    print()
+
+    # Tabel entropi
+    print("[Entropi nominal vs efektif]")
+    et = entropy_table(n)
+    for row in et:
+        print(f"  {row['nama']:<28} nominal {row['bit_nominal']:>6} bit | efektif {row['bit_efektif']:>6} bit")
+
+    results = {"setelan": vars(args), "A_first_hit": summary, "B_budget": b,
+               "C_forwarded": c, "entropi": et, "durasi_detik": round(time.time() - t0, 1)}
+    RESULT_PATH = os.path.join(HERE, "results.json")
+    with open(RESULT_PATH, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2, ensure_ascii=False)
+    print(f"\nHasil lengkap disimpan di: {RESULT_PATH}")
+
+    if args.plot:
+        make_chart(summary, strong, n)
+
+
+def make_chart(summary, strong, n):
+    """Grafik hitam putih: abu-abu bertingkat dan pola arsir, tanpa warna."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib tidak ada; lewati grafik (pip install matplotlib).")
+        return
+    labels = ["Counter\nberurutan", "PRNG\nseed waktu", "CSPRNG\n6 karakter", "CSPRNG\n128 bit"]
+    vals = [summary["sequential"]["mean"], summary["time_seeded"]["mean"],
+            summary["short_csprng"]["mean"], strong]
+    fills = ["#ffffff", "#d0d0d0", "#8c8c8c", "#2b2b2b"]
+    hatches = ["///", "\\\\\\", "...", ""]
+    fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=160)
+    bars = ax.bar(labels, vals, color=fills, edgecolor="black", linewidth=1.2)
+    for b, h in zip(bars, hatches):
+        b.set_hatch(h)
+    ax.set_yscale("log")
+    ax.set_ylabel("Permintaan sampai tautan valid pertama (skala log)")
+    ax.set_title(f"Kekuatan tautan berbagi menurut cara token dibuat ({n:,} berkas)")
+    for bar, v in zip(bars, vals):
+        ax.text(bar.get_x() + bar.get_width() / 2, v * 1.4,
+                f"{v:,.0f}" if v < 1e9 else f"{v:.1e}", ha="center", va="bottom", fontsize=8)
+    ax.set_ylim(0.5, max(vals) * 50)
+    ax.grid(axis="y", color="black", alpha=0.15)
+    fig.tight_layout()
+    out = os.path.join(HERE, "chart.png")
+    fig.savefig(out)
+    print(f"Grafik disimpan di: {out}")
+
+
+def replot():
+    """Gambar ulang chart.png dari results.json tanpa menjalankan simulasi."""
+    with open(os.path.join(HERE, "results.json"), encoding="utf-8") as f:
+        r = json.load(f)
+    make_chart(r["A_first_hit"], r["A_first_hit"]["strong_csprng"]["mean"], r["setelan"]["files"])
+
+
+if __name__ == "__main__":
+    main()
